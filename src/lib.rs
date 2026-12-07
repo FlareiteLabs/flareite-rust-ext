@@ -1,6 +1,8 @@
 //! Rust for Flareite. Highlighting needs no code, and Flareite runs
 //! rust-analyzer; this gives rust-analyzer the Cargo workspaces in the open
-//! folder that it wouldn't find on its own.
+//! folders that it wouldn't find on its own. Each open folder (a
+//! workspace's too, API 2.6) has a rust-analyzer of its own, so each is
+//! looked at on its own.
 //!
 //! rust-analyzer loads the Cargo workspace of the open folder (or, with no
 //! `Cargo.toml` there, the packages in its subfolders). A package that
@@ -49,12 +51,20 @@ enum Base {
 }
 
 /// What Cargo was asked.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Asked {
-  /// The open folder's workspace.
-  Base,
+  /// The workspace of an open folder (its path).
+  Base(String),
   /// The workspace of a folder with Rust files open.
   Files,
+}
+
+/// An open folder rust-analyzer runs in (it's trusted), and the workspace
+/// it loads there.
+#[derive(Debug, Clone, PartialEq)]
+struct Open {
+  path: String,
+  base: Base,
 }
 
 /// The workspace root folder in Cargo's answer: `locate-project` prints the
@@ -70,14 +80,14 @@ fn workspace_root(output: &ProcessOutput) -> Option<String> {
 
 #[derive(Default)]
 struct Rust {
-  /// The open folder, if it's trusted (rust-analyzer runs only then).
-  folder: Option<String>,
-  base: Option<Base>,
+  /// The open folders that are trusted (rust-analyzer runs only in those).
+  open: Vec<Open>,
   /// Folders Cargo was asked about, so each is asked once.
   asked: HashSet<String>,
   /// Cargo, running in the background, by process id.
   running: HashMap<u64, Asked>,
-  /// The workspaces of opened files, to look at once `base` is known.
+  /// The workspaces of opened files, to look at once their open folder's
+  /// workspace is known.
   found: Vec<String>,
   /// The folders rust-analyzer gets.
   folders: Vec<String>,
@@ -87,20 +97,32 @@ struct Rust {
 }
 
 impl Rust {
-  /// Starts over for the open folder: forgets its folders, and looks at the
-  /// Rust files open in it, right away while `activating` (as far as it
-  /// goes), else in the background.
+  /// Starts over for the open folders: forgets their folders, and looks at
+  /// the Rust files open in them, right away while `activating` (as far as
+  /// it goes), else in the background.
   fn start(&mut self, activating: bool) {
     *self = Self::default();
     if let Err(error) = language_servers::set_folders(SERVER, &[]) {
       log_warning(&format!("couldn't set rust-analyzer's folders: {error:?}"));
     }
-    let Some(folder) = workspace::folder().filter(|folder| folder.trusted) else {
-      return;
-    };
-    self.folder = Some(folder.path.clone());
-    self.base = Some(Base::Unknown);
-    self.ask(Asked::Base, &folder.path, activating);
+    self.open = workspace::folders()
+      .into_iter()
+      .filter(|folder| folder.trusted)
+      .map(|folder| Open {
+        path: folder.path,
+        base: Base::Unknown,
+      })
+      .collect();
+    for path in self
+      .open
+      .iter()
+      .map(|open| open.path.clone())
+      .collect::<Vec<_>>()
+    {
+      let now = activating && self.asked.len() < MAX_AT_ACTIVATION;
+      self.asked.insert(paths::key(&path));
+      self.ask(Asked::Base(path.clone()), &path, now);
+    }
     let documents = host::documents().unwrap_or_default();
     for document in documents {
       let now = activating && self.asked.len() < MAX_AT_ACTIVATION;
@@ -108,13 +130,22 @@ impl Rust {
     }
   }
 
-  /// A document is open: if it's a Rust file in the open folder, asks
+  /// The open folder holding `path` (the innermost), if one does.
+  fn open_of(&self, path: &str) -> Option<&Open> {
+    self
+      .open
+      .iter()
+      .filter(|open| paths::inside(path, &open.path))
+      .max_by_key(|open| open.path.len())
+  }
+
+  /// A document is open: if it's a Rust file in an open folder, asks
   /// Cargo for its workspace, once per folder.
   fn opened(&mut self, document: &DocumentInfo, now: bool) {
-    let (Some(folder), Some(path)) = (&self.folder, &document.path) else {
+    let Some(path) = &document.path else {
       return;
     };
-    if self.stopped || document.language.as_deref() != Some("rust") || !paths::inside(path, folder)
+    if self.stopped || document.language.as_deref() != Some("rust") || self.open_of(path).is_none()
     {
       return;
     }
@@ -162,7 +193,7 @@ impl Rust {
       Ok(output) => workspace_root(&output),
       Err(error) => {
         self.failed(&error);
-        if asked == Asked::Base {
+        if matches!(asked, Asked::Base(_)) {
           // Without the open folder's workspace, nothing can be compared.
           return;
         }
@@ -170,7 +201,11 @@ impl Rust {
       }
     };
     match asked {
-      Asked::Base => self.base = Some(root.map_or(Base::Subfolders, Base::Workspace)),
+      Asked::Base(path) => {
+        if let Some(open) = self.open.iter_mut().find(|open| open.path == path) {
+          open.base = root.map_or(Base::Subfolders, Base::Workspace);
+        }
+      }
       Asked::Files => self.found.extend(root),
     }
     self.update();
@@ -194,39 +229,23 @@ impl Rust {
 
   /// Whether rust-analyzer loads the workspace with its root in `root`
   /// without being told: it's the open folder's, or the folder has none
-  /// and it's in one of its subfolders. A workspace outside the open folder
-  /// can't be given to it either.
+  /// and it's in one of its subfolders. A workspace outside the open
+  /// folders can't be given to it either.
   fn loaded(&self, root: &str) -> bool {
-    let Some(folder) = &self.folder else {
+    let Some(open) = self.open_of(root) else {
       return true;
     };
-    if !paths::inside(root, folder) {
-      return true;
-    }
-    match &self.base {
-      Some(Base::Workspace(base)) => paths::same(root, base),
-      Some(Base::Subfolders) => {
-        paths::parent(root).is_some_and(|parent| paths::same(parent, folder))
-      }
-      Some(Base::Unknown) | None => true,
+    match &open.base {
+      Base::Workspace(base) => paths::same(root, base),
+      Base::Subfolders => paths::parent(root).is_some_and(|parent| paths::same(parent, &open.path)),
+      Base::Unknown => true,
     }
   }
 
   /// Gives rust-analyzer the workspaces found that it doesn't load, once
-  /// the open folder's is known.
+  /// the workspace of the open folder they're in is known.
   fn update(&mut self) {
-    if !matches!(self.base, Some(Base::Workspace(_) | Base::Subfolders)) {
-      return;
-    }
-    let mut changed = false;
-    for root in std::mem::take(&mut self.found) {
-      let known = self.folders.iter().any(|folder| paths::same(folder, &root));
-      if !known && !self.loaded(&root) {
-        self.folders.push(root);
-        changed = true;
-      }
-    }
-    if changed {
+    if self.collect() {
       host::log(
         LogLevel::Info,
         &format!("rust-analyzer also gets {}", self.folders.join(", ")),
@@ -235,6 +254,29 @@ impl Rust {
         log_warning(&format!("couldn't set rust-analyzer's folders: {error:?}"));
       }
     }
+  }
+
+  /// Moves the workspaces found that rust-analyzer doesn't load into
+  /// `folders`, once their open folder's workspace is known. Returns
+  /// whether `folders` changed.
+  fn collect(&mut self) -> bool {
+    let mut changed = false;
+    for root in std::mem::take(&mut self.found) {
+      if self
+        .open_of(&root)
+        .is_some_and(|open| open.base == Base::Unknown)
+      {
+        // Looked at again once that folder's workspace is known.
+        self.found.push(root);
+        continue;
+      }
+      let known = self.folders.iter().any(|folder| paths::same(folder, &root));
+      if !known && !self.loaded(&root) {
+        self.folders.push(root);
+        changed = true;
+      }
+    }
+    changed
   }
 }
 
@@ -257,7 +299,7 @@ impl Extension for Rust {
           self.answered(asked, finished.outcome);
         }
       }
-      // Another folder, or the user trusted this one.
+      // Other folders, or the user trusted one.
       Event::FolderChanged => self.start(false),
       _ => {}
     }
@@ -273,8 +315,10 @@ mod tests {
 
   fn rust(base: Base) -> Rust {
     Rust {
-      folder: Some(r"D:\Projects\os".into()),
-      base: Some(base),
+      open: vec![Open {
+        path: r"D:\Projects\os".into(),
+        base,
+      }],
       ..Rust::default()
     }
   }
@@ -311,10 +355,28 @@ mod tests {
   }
 
   #[test]
+  fn each_open_folder_has_its_own_workspace() {
+    let mut both = rust(Base::Workspace(r"D:\Projects\os".into()));
+    both.open.push(Open {
+      path: r"D:\Projects\tools".into(),
+      base: Base::Unknown,
+    });
+    both.found.push(r"D:\Projects\os\kernel".into());
+    both.found.push(r"D:\Projects\tools\xtask".into());
+    assert!(both.collect());
+    // The first folder's is known; the second's waits for Cargo.
+    assert_eq!(both.folders, [r"D:\Projects\os\kernel"]);
+    assert_eq!(both.found, [r"D:\Projects\tools\xtask"]);
+    both.open[1].base = Base::Workspace(r"D:\Projects\tools".into());
+    assert!(both.loaded(r"D:\Projects\tools"));
+    assert!(!both.loaded(r"D:\Projects\tools\xtask"));
+  }
+
+  #[test]
   fn nothing_is_given_until_the_folders_workspace_is_known() {
     let mut waiting = rust(Base::Unknown);
     waiting.found.push(r"D:\Projects\os\kernel".into());
-    waiting.update();
+    assert!(!waiting.collect());
     assert!(waiting.folders.is_empty());
     assert_eq!(waiting.found.len(), 1);
   }

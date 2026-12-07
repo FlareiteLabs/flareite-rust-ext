@@ -5,7 +5,7 @@
 # folders. See Flareite's docs/extensions.md#languages.
 id = "flareite.rust"
 name = "Rust"
-version = "1.1.0"
+version = "1.2.0"
 description = "Rust highlighting, and rust-analyzer for diagnostics, hover, definitions, and completion."
 author = "Flareite"
 icon = "icon.svg"

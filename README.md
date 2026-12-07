@@ -37,6 +37,9 @@ workspace it wouldn't load as another workspace folder. Go to definition, hover,
 then work in those packages too. This is why the extension asks to read documents (to hear which
 files open) and to run `cargo`.
 
+In a workspace of several folders (extension API 2.6), each folder has a rust-analyzer of its
+own, and each is looked at this way.
+
 ## More settings
 
 rust-analyzer's settings (as VS Code names them) go in `settings.toml`, or in a folder's
